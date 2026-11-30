@@ -153,7 +153,28 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; word-
 .add-proj .i { width: 13px; height: 13px; }
 .add-proj:hover { color: var(--accent); }
 .empty-side { color: var(--muted); padding: 8px; font-size: 12.5px; }
-.sidebar-foot { padding: 8px; border-top: 1px solid var(--border); }
+.sidebar-foot { padding: 8px; border-top: 1px solid var(--border); display: flex; align-items: center; gap: 4px; }
+.sidebar-foot #open-settings { flex: 1; width: auto; }
+.sync-indicator {
+  display: inline-flex; align-items: center; gap: 6px; border: 0; background: transparent; color: var(--muted);
+  font-size: 11.5px; padding: 4px 8px; border-radius: 7px; white-space: nowrap; max-width: 130px;
+}
+.sync-indicator span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.sync-indicator:hover { background: var(--hover); color: var(--text); }
+.sync-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--s-done); flex: none; }
+.sync-indicator.busy .sync-dot { background: var(--accent); animation: pulse 1s ease-in-out infinite; }
+.sync-indicator.warn .sync-dot { background: var(--s-in-progress); }
+.sync-indicator.bad { color: var(--danger); }
+.sync-indicator.bad .sync-dot { background: var(--danger); }
+@keyframes pulse { 50% { opacity: .3; } }
+.acct { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 6px; }
+.acct-email { font-weight: 600; }
+.sync-msg { margin: 4px 0 8px; color: var(--muted); }
+.sync-msg.bad { color: var(--danger); }
+.client-note { margin: 12px 0 0; }
+.linklike { border: 0; background: none; color: var(--accent); padding: 0; font-size: inherit; }
+.settings a { color: var(--accent); }
+.btn:disabled { opacity: .55; cursor: default; }
 
 /* ---------- buttons & inputs ---------- */
 .btn {

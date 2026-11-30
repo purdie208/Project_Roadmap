@@ -18,6 +18,16 @@ contextBridge.exposeInMainWorld('api', {
   importBackup: () => ipcRenderer.invoke('data:import'),
   testNotification: () => ipcRenderer.invoke('notify:test'),
 
+  syncStatus: () => ipcRenderer.invoke('sync:status'),
+  syncSetClient: (clientId, clientSecret) => ipcRenderer.invoke('sync:setClient', { clientId, clientSecret }),
+  syncSignIn: (kind) => ipcRenderer.invoke('sync:signIn', kind),
+  syncSignOut: (kind) => ipcRenderer.invoke('sync:signOut', kind),
+  syncNow: () => ipcRenderer.invoke('sync:now'),
+  backupNow: () => ipcRenderer.invoke('backup:now'),
+  openBackupFolder: () => ipcRenderer.invoke('backup:openFolder'),
+  onSyncStatus: (cb) => ipcRenderer.on('sync:status', (_e, s) => cb(s)),
+  onStateReplace: (cb) => ipcRenderer.on('state:replace', (_e, s) => cb(s)),
+
   onOpenItem: (cb) => ipcRenderer.on('open-item', (_e, id) => cb(id)),
   onNewItem: (cb) => ipcRenderer.on('new-item', () => cb()),
 });

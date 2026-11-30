@@ -39,6 +39,22 @@ jobs:
       - name: Make sure the Electron binary is downloaded
         run: node node_modules/electron/install.js
 
+      # Bakes the Google sign-in client into the app, if the repo has the secrets.
+      # Without them the app still works; sync is set up in Settings instead.
+      - name: Add Google sign-in config
+        shell: pwsh
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: |
+          if ($env:GOOGLE_CLIENT_ID -and $env:GOOGLE_CLIENT_SECRET) {
+            @{ clientId = $env:GOOGLE_CLIENT_ID; clientSecret = $env:GOOGLE_CLIENT_SECRET } |
+              ConvertTo-Json | Set-Content -Encoding utf8NoBOM src/oauth-config.json
+            Write-Host "Google sign-in config added."
+          } else {
+            Write-Host "::notice::GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET secrets not set; sync will be set up in the app's Settings."
+          }
+
       - name: Build
         run: npx electron-builder --win --publish never
 

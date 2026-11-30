@@ -69,7 +69,36 @@ If the tag and the `package.json` version don't match, the build stops with an e
 - **Images.** Paste a screenshot (Win+Shift+S, then Ctrl+V) to attach it to the open item. With no item open, pasting creates a new idea from the screenshot. You can also drop image files onto a card or into the editor.
 - **Priorities, tags, checklists and notes** on every item. Search covers all of them.
 - **Light and dark themes** that follow Windows by default. You can override this in Settings.
-- **Backups.** Export and import a single `.json` file that includes your images.
+- **Sync between computers** through your Google Drive. Changes merge item by item, so nothing is lost if both PCs changed things while offline.
+- **Backups.** Automatic daily backups to a personal Google Drive (the latest 30 are kept). You can also export and import a single backup file that includes your images.
+
+## Set up Google sync
+
+Sync and personal backups sign in through your own Google Cloud project. You only do this once, and it's free.
+
+1. **Create a project.** Go to [console.cloud.google.com](https://console.cloud.google.com/), create a project named `Roadmap`, and select it.
+2. **Turn on the Drive API.** Under **APIs & Services → Library**, search for **Google Drive API** and click **Enable**.
+3. **Set up the consent screen.** Open **Google Auth Platform** (shown as "OAuth consent screen" in some consoles).
+   - **Branding:** set the app name to `Roadmap` and use your email for support and developer contact. Don't upload a logo, because a logo triggers Google's review process.
+   - **Audience:** choose **External**, then click **Publish app** so it's **In production**. External is what lets a personal Gmail account sign in for backups. "Testing" mode would sign you out every 7 days.
+   - **Data access:** add the scopes `.../auth/drive.appdata` and `.../auth/drive.file`. Both are non-sensitive, so Google doesn't need to review the app.
+4. **Create the client.** Under **Clients → Create client**, choose **Desktop app** and name it `Roadmap`. Copy the **Client ID** and **Client secret**.
+5. **Give them to Roadmap.** Choose one:
+   - Paste them in Roadmap under **Settings → Sync & backups → Connect** (once on each PC), or
+   - Add them to this GitHub repo as Actions secrets named `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Releases built after that have them built in, so you just click **Sign in**.
+6. **Workspace admins:** if your organization restricts third-party apps, go to **admin.google.com → Security → Access and data control → API controls → Manage third-party app access** and mark the Roadmap client ID as **Trusted**.
+
+Then, in **Settings**:
+- **Sync between computers → Sign in with Google.** Use your work account on every PC.
+- **Backups to personal Google Drive → Sign in with a personal account.** This is optional.
+
+### How sync behaves
+- Roadmap stores its data in a hidden app folder in your Google Drive. It can't see your other Drive files, and they can't see it.
+- It syncs at startup, a few seconds after each change, when you switch back to the window, and every 3 minutes. On quit it pushes any unsynced changes.
+- Offline edits sync when you reconnect. If both PCs changed different things, both changes are kept. If both changed the *same* item, the most recent edit wins.
+- The first time a PC signs in: a fresh install simply takes the synced data. If the PC already has items, Roadmap asks whether to merge them or use the synced copy.
+- Sign-in tokens are encrypted with Windows' own data protection and are stored only on that PC.
+- To restore a personal backup, download it from the **Roadmap Backups** folder in Drive and use **Settings → Import backup** (`.json.gz` files work as-is).
 
 ## Keyboard
 
@@ -86,12 +115,16 @@ If the tag and the `package.json` version don't match, the build stops with an e
 Everything is stored locally in `%APPDATA%\Roadmap` (Settings → Open data folder):
 - `roadmap.json`: your data. A copy is saved to `roadmap.backup.json` each time the app starts.
 - `images\`: attached images.
+- `accounts.json`: Google sign-ins (encrypted) and sync status.
 
 ## Project layout
 
 ```
 src/main.js          Electron main process: window, tray, notifications, file I/O
 src/store.js         JSON persistence and data normalization
+src/merge.js         Merges two copies of the data (per item, newest change wins)
+src/sync.js          Google Drive sync and personal backups
+src/google.js        Google sign-in and Drive API calls
 src/preload.js       Safe bridge between the UI and the main process
 src/renderer/        UI (plain HTML/CSS/JS, no build step)
 scripts/make-icon.js Regenerates assets/icon.png

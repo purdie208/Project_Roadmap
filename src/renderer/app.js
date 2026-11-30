@@ -141,10 +141,50 @@ function saveUi() {
   try { localStorage.setItem('roadmap-ui', JSON.stringify(rest)); } catch { /* ignore */ }
 }
 
+// ---- change tracking for sync ----
+// Every record carries `_m`, the time it last changed. Rather than stamping it
+// in every edit, each save compares records with the last saved version.
+let snapshot = new Map();
+const allEntities = () => [...state.categories, ...state.projects, ...state.items];
+const entityKey = (e) => { const { _m, ...rest } = e; return JSON.stringify(rest); };
+function takeSnapshot() {
+  snapshot = new Map(allEntities().map((e) => [e.id, entityKey(e)]));
+}
+function stampChanges() {
+  const now = nowIso();
+  const next = new Map();
+  for (const e of allEntities()) {
+    const key = entityKey(e);
+    if (snapshot.get(e.id) !== key) e._m = now;
+    next.set(e.id, key);
+  }
+  snapshot = next;
+}
+// Records that a category, project or item was deleted, so the deletion syncs.
+function markDeleted(...ids) {
+  const now = nowIso();
+  state.deleted ||= {};
+  for (const id of ids) state.deleted[id] = now;
+}
+function unmarkDeleted(...ids) {
+  for (const id of ids) delete state.deleted?.[id];
+}
+
 let saveTimer = null;
 function save() { clearTimeout(saveTimer); saveTimer = setTimeout(flush, 250); }
-function flush() { clearTimeout(saveTimer); saveTimer = null; api.saveState(state); }
+function flush() { clearTimeout(saveTimer); saveTimer = null; stampChanges(); api.saveState(state); }
 window.addEventListener('beforeunload', () => { if (saveTimer) flush(); });
+
+// Replaces the whole state (after sync brought in changes, or an import).
+function applyState(next) {
+  state = next;
+  takeSnapshot();
+  if (editingId && !itemById(editingId)) hideDrawer();
+  if (lightbox && !itemById(lightbox.itemId)) closeLightbox();
+  renderAll();
+  // Don't yank the editor out from under someone who's typing in it.
+  if (editingId && !document.activeElement?.closest('#drawer')) renderDrawer();
+}
 
 function touch(it) { it.updatedAt = nowIso(); save(); }
 
@@ -553,12 +593,19 @@ function deleteItem(it) {
   const idx = state.items.indexOf(it);
   if (idx < 0) return;
   state.items.splice(idx, 1);
+  markDeleted(it.id);
   if (editingId === it.id) hideDrawer();
   save();
   renderAll();
   toast(`Deleted “${it.title.trim() || 'Untitled'}”`, {
     action: 'Undo',
-    onAction: () => { state.items.splice(Math.min(idx, state.items.length), 0, it); save(); renderAll(); },
+    onAction: () => {
+      if (itemById(it.id)) return;
+      state.items.splice(Math.min(idx, state.items.length), 0, it);
+      unmarkDeleted(it.id);
+      save();
+      renderAll();
+    },
   });
 }
 
@@ -615,6 +662,7 @@ function hideDrawer() {
 function discardIfEmpty(it) {
   if (!it.title.trim() && !it.notes.trim() && !it.images.length && !it.checklist.length && !it.tags.length && !it.deadline) {
     state.items = state.items.filter((i) => i !== it);
+    markDeleted(it.id);
     save();
   }
 }
@@ -1035,6 +1083,7 @@ function categoryMenu(anchor, c) {
           `“${c.name}” and its ${plural(projs.length, 'project')} and ${plural(n, 'item')} will be permanently deleted.`);
         if (!ok) return;
         if (editingId && ids.has(itemById(editingId)?.projectId)) hideDrawer();
+        markDeleted(c.id, ...ids, ...state.items.filter((i) => ids.has(i.projectId)).map((i) => i.id));
         state.items = state.items.filter((i) => !ids.has(i.projectId));
         state.projects = state.projects.filter((p) => p.categoryId !== c.id);
         state.categories = state.categories.filter((x) => x !== c);
@@ -1059,6 +1108,7 @@ function projectMenu(anchor, p) {
         const ok = await confirmDialog('Delete project?', `“${p.name}” and its ${plural(n, 'item')} will be permanently deleted.`);
         if (!ok) return;
         if (editingId && itemById(editingId)?.projectId === p.id) hideDrawer();
+        markDeleted(p.id, ...state.items.filter((i) => i.projectId === p.id).map((i) => i.id));
         state.items = state.items.filter((i) => i.projectId !== p.id);
         state.projects = state.projects.filter((x) => x !== p);
         save();
@@ -1089,6 +1139,7 @@ async function openSettings() {
       <label class="check-row ${info.packaged ? '' : 'disabled'}"><input type="checkbox" id="s-login" ${s.launchAtLogin ? 'checked' : ''} ${info.packaged ? '' : 'disabled'}>
         <span>Start Roadmap when I sign in to Windows<small>${info.packaged ? 'Starts quietly in the tray.' : 'Available in the installed app (npm run dist).'}</small></span></label>
     </section>
+    <div id="s-sync"></div>
     <section><h3>Your data</h3>
       <p class="small muted">Everything is stored on this PC in <code>${esc(info.dataDir)}</code></p>
       <div class="row-btns">
@@ -1104,7 +1155,9 @@ async function openSettings() {
     body,
     wide: true,
     onMount: (m) => {
+      renderSyncSettings();
       m.addEventListener('click', async (e) => {
+        if (await handleSyncClick(e)) return;
         const th = e.target.closest('[data-theme]');
         if (th) {
           s.theme = th.dataset.theme;
@@ -1124,8 +1177,8 @@ async function openSettings() {
         if (e.target.closest('#s-import')) {
           const r = await api.importBackup();
           if (r.ok) {
-            state = r.state;
             hideDrawer();
+            applyState(r.state);
             closeModal();
             ui.scope = 'all';
             renderAll();
@@ -1139,10 +1192,123 @@ async function openSettings() {
         if (t.id === 's-tray') s.minimizeToTray = t.checked;
         if (t.id === 's-login') s.launchAtLogin = t.checked;
         if (t.id === 's-defrem') s.defaultReminder = t.value === 'none' ? null : Number(t.value);
+        if (t.id === 's-autobackup') s.autoBackup = t.checked;
         save();
       });
     },
   });
+}
+
+// ================= sync & backups =================
+
+const SETUP_GUIDE = 'https://github.com/purdie208/Project_Roadmap#set-up-google-sync';
+let syncStatus = null;
+
+function syncLabel(s) {
+  if (!s?.sync.email) return null;
+  switch (s.sync.state) {
+    case 'syncing': return { cls: 'busy', text: 'Syncing…' };
+    case 'offline': return { cls: 'warn', text: 'Offline' };
+    case 'auth': return { cls: 'bad', text: 'Sign in again' };
+    case 'error': return { cls: 'bad', text: 'Sync problem' };
+    default: return { cls: 'ok', text: s.sync.lastSync ? `Synced ${relTime(s.sync.lastSync)}` : 'Synced' };
+  }
+}
+
+function renderSyncIndicator() {
+  const el = $('#sync-indicator');
+  const l = syncLabel(syncStatus);
+  el.hidden = !l;
+  if (!l) return;
+  el.className = `sync-indicator ${l.cls}`;
+  el.innerHTML = `<span class="sync-dot"></span><span>${esc(l.text)}</span>`;
+  el.title = syncStatus.sync.message || `Synced with ${syncStatus.sync.email}. Click to sync now.`;
+}
+
+function renderSyncSettings() {
+  const el = $('#s-sync');
+  const s = syncStatus;
+  if (!el || !s) return;
+  if (!s.configured) {
+    el.innerHTML = `<section><h3>Sync &amp; backups</h3>
+      <p class="small muted">Sync between computers and back up to Google Drive. This needs a one-time connection to a Google Cloud project
+        (<a href="${SETUP_GUIDE}" target="_blank">setup guide</a>). Paste its OAuth client ID and secret here.</p>
+      <label class="field"><span>Client ID</span><input class="input" id="s-client-id" placeholder="xxxx.apps.googleusercontent.com" spellcheck="false"></label>
+      <label class="field"><span>Client secret</span><input class="input" id="s-client-secret" type="password" spellcheck="false"></label>
+      <button class="btn sm primary" id="s-client-save">Connect</button>
+    </section>`;
+    return;
+  }
+  const line = (k) => (s[k].message ? `<div class="small sync-msg ${['error', 'auth'].includes(s[k].state) ? 'bad' : ''}">${esc(s[k].message)}</div>` : '');
+  const busy = (k) => ['syncing', 'signing-in'].includes(s[k].state);
+  const syncPart = s.sync.email ? `
+      <div class="acct"><span class="acct-email">${esc(s.sync.email)}</span><span class="muted small">${s.sync.lastSync ? `Last synced ${relTime(s.sync.lastSync)}` : 'Not synced yet'}</span></div>
+      ${line('sync')}
+      <div class="row-btns">
+        <button class="btn sm" id="s-sync-now" ${busy('sync') ? 'disabled' : ''}>${busy('sync') ? 'Syncing…' : 'Sync now'}</button>
+        ${s.sync.state === 'auth' ? '<button class="btn sm primary" data-signin="sync">Sign in again</button>' : ''}
+        <button class="btn sm ghost" data-signout="sync">Sign out</button>
+      </div>` : `
+      <p class="small muted">Sign in with your work Google account. Your roadmap is kept in a hidden app folder in its Google Drive, and every PC signed in to the same account stays in sync.</p>
+      ${line('sync')}
+      <button class="btn sm primary" data-signin="sync" ${busy('sync') ? 'disabled' : ''}>${busy('sync') ? 'Waiting for browser…' : 'Sign in with Google'}</button>`;
+  const backupPart = s.backup.email ? `
+      <div class="acct"><span class="acct-email">${esc(s.backup.email)}</span><span class="muted small">${s.backup.lastBackup ? `Last backup ${relTime(s.backup.lastBackup)}` : 'No backup yet'}</span></div>
+      ${line('backup')}
+      <label class="check-row"><input type="checkbox" id="s-autobackup" ${state.settings.autoBackup ? 'checked' : ''}><span>Back up automatically every day<small>Keeps the 30 most recent backups in a “Roadmap Backups” folder.</small></span></label>
+      <div class="row-btns">
+        <button class="btn sm" id="s-backup-now" ${busy('backup') ? 'disabled' : ''}>${busy('backup') ? 'Backing up…' : 'Back up now'}</button>
+        <button class="btn sm" id="s-backup-open" ${s.backup.folderId ? '' : 'disabled'}>${icon('external')}Open in Google Drive</button>
+        ${s.backup.state === 'auth' ? '<button class="btn sm primary" data-signin="backup">Sign in again</button>' : ''}
+        <button class="btn sm ghost" data-signout="backup">Sign out</button>
+      </div>` : `
+      <p class="small muted">Optionally sign in with a personal Google account to keep daily backups in its Google Drive. To restore one, download it from Drive and use Import backup.</p>
+      ${line('backup')}
+      <button class="btn sm" data-signin="backup" ${busy('backup') ? 'disabled' : ''}>${busy('backup') ? 'Waiting for browser…' : 'Sign in with a personal account'}</button>`;
+  el.innerHTML = `
+    <section><h3>Sync between computers</h3>${syncPart}</section>
+    <section><h3>Backups to personal Google Drive</h3>${backupPart}
+      ${s.bundledClient ? '' : `<p class="small muted client-note">Google client: <code>${esc(s.clientId)}</code> <button class="linklike" id="s-client-change">Change</button></p>`}
+    </section>`;
+}
+
+async function handleSyncClick(e) {
+  const t = e.target;
+  if (t.closest('#s-client-save')) {
+    const r = await api.syncSetClient($('#s-client-id').value, $('#s-client-secret').value);
+    if (!r.ok) toast(r.error);
+    return true;
+  }
+  if (t.closest('#s-client-change')) {
+    syncStatus = { ...syncStatus, configured: false };
+    renderSyncSettings();
+    return true;
+  }
+  const si = t.closest('[data-signin]');
+  if (si) {
+    const r = await api.syncSignIn(si.dataset.signin);
+    if (r.ok) toast(si.dataset.signin === 'sync' ? 'Sync is on.' : 'Backups are on. The first backup is done.');
+    else if (r.error) toast(r.error);
+    return true;
+  }
+  const so = t.closest('[data-signout]');
+  if (so) {
+    const kind = so.dataset.signout;
+    // A native confirm, so the Settings dialog underneath stays open.
+    const ok = window.confirm(kind === 'sync'
+      ? 'Stop syncing this PC? Your items stay on this PC and in Google Drive.'
+      : 'Stop backing up to this account? Existing backups stay in Google Drive.');
+    if (ok) await api.syncSignOut(kind);
+    return true;
+  }
+  if (t.closest('#s-sync-now')) { api.syncNow(); return true; }
+  if (t.closest('#s-backup-now')) {
+    const ok = await api.backupNow();
+    if (ok) toast('Backup saved to Google Drive.');
+    return true;
+  }
+  if (t.closest('#s-backup-open')) { api.openBackupFolder(); return true; }
+  return false;
 }
 
 // ================= global events =================
@@ -1199,6 +1365,10 @@ function bindEvents() {
   });
 
   $('#open-settings').addEventListener('click', openSettings);
+  $('#sync-indicator').addEventListener('click', () => {
+    if (['auth', 'error'].includes(syncStatus?.sync.state)) openSettings();
+    else api.syncNow();
+  });
 
   const search = $('#search');
   const runSearch = debounce(() => { ui.search = search.value; renderMain(); }, 120);
@@ -1380,17 +1550,32 @@ function bindEvents() {
 
 (async function init() {
   state = await api.loadState();
+  takeSnapshot();
   bindEvents();
   renderAll();
+  syncStatus = await api.syncStatus();
+  renderSyncIndicator();
   ready = true;
   whenReadyQueue.splice(0).forEach((fn) => fn());
-  // Keep relative dates ("Today", "Overdue") fresh.
+  // Keep relative dates ("Today", "Overdue", "Synced 2m ago") fresh.
   setInterval(() => {
+    renderSyncIndicator();
     if (dragId || $('#menu-root').firstChild) return;
     renderSidebar();
     renderMain();
   }, 60000);
 })();
+
+api.onSyncStatus((s) => {
+  syncStatus = s;
+  renderSyncIndicator();
+  renderSyncSettings();
+});
+api.onStateReplace((next) => whenReady(() => {
+  // Unsaved edits go first; the main process merges them and sends the result back.
+  if (saveTimer) { flush(); return; }
+  applyState(next);
+}));
 
 api.onOpenItem((id) => whenReady(() => {
   const it = itemById(id);

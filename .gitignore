@@ -1,3 +1,5 @@
 node_modules/
 dist/
 .dev-data/
+# Google OAuth client, generated from GitHub secrets at build time
+src/oauth-config.json

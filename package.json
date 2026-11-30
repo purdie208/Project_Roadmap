@@ -1,7 +1,7 @@
 {
   "name": "project-roadmap",
   "productName": "Roadmap",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A personal roadmap for tracking ideas and features across your projects.",
   "main": "src/main.js",
   "private": true,

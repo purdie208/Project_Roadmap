@@ -10,7 +10,9 @@ const DEFAULT_SETTINGS = {
   minimizeToTray: true,
   launchAtLogin: false,
   defaultReminder: 60,
+  autoBackup: true,
 };
+const EPOCH = '1970-01-01T00:00:00.000Z';
 
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
@@ -52,13 +54,16 @@ function seed() {
     updatedAt: now,
     completedAt: null,
   };
-  return {
+  // Seeded records use the epoch as their change time, so on a second PC that
+  // signs in to sync, the real data from the cloud always wins over the seed.
+  return normalize({
     version: 1,
     settings: { ...DEFAULT_SETTINGS },
     categories: [work, personal],
     projects: [workGeneral, personalGeneral],
     items: [welcome],
-  };
+    deleted: {},
+  });
 }
 
 function normalizeItem(it) {
@@ -84,7 +89,16 @@ function normalizeItem(it) {
     createdAt: it.createdAt || now,
     updatedAt: it.updatedAt || now,
     completedAt: it.completedAt || null,
+    _m: typeof it._m === 'string' ? it._m : EPOCH,
   };
+}
+
+function normalizeDeleted(d) {
+  const out = {};
+  if (d && typeof d === 'object') {
+    for (const [id, at] of Object.entries(d)) if (typeof at === 'string') out[id] = at;
+  }
+  return out;
 }
 
 function normalize(s) {
@@ -97,6 +111,7 @@ function normalize(s) {
       name: String(c.name || 'Untitled'),
       color: c.color || '#7a869a',
       order: Number.isFinite(c.order) ? c.order : i,
+      _m: typeof c._m === 'string' ? c._m : EPOCH,
     })),
     projects: (Array.isArray(s.projects) ? s.projects : []).map((p, i) => ({
       id: String(p.id || uid()),
@@ -104,8 +119,10 @@ function normalize(s) {
       name: String(p.name || 'Untitled'),
       color: typeof p.color === 'string' ? p.color : '',
       order: Number.isFinite(p.order) ? p.order : i,
+      _m: typeof p._m === 'string' ? p._m : EPOCH,
     })),
     items: (Array.isArray(s.items) ? s.items : []).map(normalizeItem),
+    deleted: normalizeDeleted(s.deleted),
   };
 }
 
@@ -116,6 +133,7 @@ class Store {
     this.imagesDir = path.join(dir, 'images');
     this.state = null;
     this.timer = null;
+    this.rev = 0; // bumps on every change, so sync can tell when there's something new
     fs.mkdirSync(this.imagesDir, { recursive: true });
   }
 
@@ -139,6 +157,7 @@ class Store {
 
   save(state) {
     this.state = normalize(state);
+    this.rev++;
     clearTimeout(this.timer);
     this.timer = setTimeout(() => this.flush(), 300);
   }
@@ -182,4 +201,4 @@ class Store {
   }
 }
 
-module.exports = { Store };
+module.exports = { Store, normalize };

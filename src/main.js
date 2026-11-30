@@ -7,7 +7,14 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
-const { Store } = require('./store');
+const { Store, normalize } = require('./store');
+const { mergeStates, sameContent } = require('./merge');
+const { SyncEngine, buildBackup, parseBackup } = require('./sync');
+
+// Google OAuth client for sync. Release builds get this file from GitHub
+// secrets; otherwise the client ID can be entered in Settings.
+let BUNDLED_CLIENT = null;
+try { BUNDLED_CLIENT = require('./oauth-config.json'); } catch { /* not bundled */ }
 
 // Lets you run a throwaway copy against a separate data folder (used for testing).
 if (process.env.ROADMAP_DATA_DIR) app.setPath('userData', path.resolve(process.env.ROADMAP_DATA_DIR));
@@ -31,6 +38,9 @@ let tray = null;
 let store = null;
 let quitting = false;
 let reminderTimer = null;
+let sync = null;
+let lastFocusSync = 0;
+let quitSyncDone = false;
 const liveNotifications = new Set();
 
 // ---------- window ----------
@@ -90,6 +100,10 @@ function createWindow(forceShow = false) {
     }
   });
   win.on('closed', () => { win = null; });
+  // Pick up changes from the other PC when you come back to the window.
+  win.on('focus', () => {
+    if (Date.now() - lastFocusSync > 30e3) { lastFocusSync = Date.now(); sync?.schedule(300); }
+  });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) shell.openExternal(url);
@@ -268,31 +282,23 @@ async function exportBackup() {
     filters: [{ name: 'Roadmap backup', extensions: ['json'] }],
   });
   if (r.canceled || !r.filePath) return { ok: false };
-  const images = {};
-  for (const it of store.state.items) {
-    for (const im of it.images) {
-      const p = path.join(store.imagesDir, im.file);
-      if (fs.existsSync(p)) images[im.file] = fs.readFileSync(p).toString('base64');
-    }
-  }
-  fs.writeFileSync(r.filePath, JSON.stringify({
-    format: 'roadmap-backup', version: 1, exportedAt: new Date().toISOString(), state: store.state, images,
-  }));
-  return { ok: true, path: r.filePath, images: Object.keys(images).length };
+  const backup = buildBackup(store);
+  fs.writeFileSync(r.filePath, JSON.stringify(backup));
+  return { ok: true, path: r.filePath, images: Object.keys(backup.images).length };
 }
 
 async function importBackup() {
   const r = await dialog.showOpenDialog(win, {
     title: 'Import backup',
     properties: ['openFile'],
-    filters: [{ name: 'Roadmap backup', extensions: ['json'] }],
+    filters: [{ name: 'Roadmap backup', extensions: ['json', 'gz'] }],
   });
   if (r.canceled || !r.filePaths[0]) return { ok: false };
   let data;
   try {
-    data = JSON.parse(fs.readFileSync(r.filePaths[0], 'utf8'));
+    data = parseBackup(fs.readFileSync(r.filePaths[0]));
   } catch {
-    return { ok: false, error: 'That file is not valid JSON.' };
+    return { ok: false, error: 'That file is not a readable backup.' };
   }
   if (data?.format !== 'roadmap-backup' || !data.state) return { ok: false, error: 'That file is not a Roadmap backup.' };
   const { response } = await dialog.showMessageBox(win, {
@@ -313,21 +319,105 @@ async function importBackup() {
       fs.writeFileSync(path.join(store.imagesDir, name), Buffer.from(String(b64), 'base64'));
     }
   }
-  store.save(data.state);
+  // Replace, not merge: everything in the backup counts as changed now, and
+  // everything that isn't in it is marked deleted (on the other PC too).
+  const now = new Date().toISOString();
+  const incoming = normalize(data.state);
+  const keep = new Set();
+  for (const e of [...incoming.categories, ...incoming.projects, ...incoming.items]) { e._m = now; keep.add(e.id); }
+  for (const e of [...store.state.categories, ...store.state.projects, ...store.state.items]) {
+    if (!keep.has(e.id)) incoming.deleted[e.id] = now;
+  }
+  for (const id of keep) delete incoming.deleted[id];
+  incoming.settings = { ...store.state.settings, ...incoming.settings };
+  store.save(incoming);
   store.flush();
   applySettings(store.state.settings);
+  sync?.schedule(500);
   return { ok: true, state: store.state };
 }
+
+// ---------- sync glue ----------
+
+function sendState() {
+  if (win && !win.isDestroyed()) win.webContents.send('state:replace', store.state);
+}
+
+function applyRemote(merged) {
+  store.save(merged);
+  sendState();
+  clearTimeout(reminderTimer);
+  reminderTimer = setTimeout(checkReminders, 1500);
+}
+
+async function askFirstSync() {
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'question',
+    title: 'Turn on sync',
+    message: 'This PC already has roadmap items, and so does your Google Drive.',
+    detail: 'Merge keeps everything from both. "Use the synced copy" replaces this PC\'s items with the ones from Google Drive.',
+    buttons: ['Merge both', 'Use the synced copy', 'Cancel'],
+    defaultId: 0,
+    cancelId: 2,
+  });
+  return ['merge', 'replace', 'cancel'][response];
+}
+
+function createSync() {
+  sync = new SyncEngine({
+    store,
+    bundledClient: BUNDLED_CLIENT,
+    applyRemote,
+    askFirstSync,
+    onStatus: (status) => { if (win && !win.isDestroyed()) win.webContents.send('sync:status', status); },
+  });
+}
+
+// In tests, finish the browser sign-in step automatically.
+const testOpenUrl = process.env.ROADMAP_TEST_AUTO_AUTH ? (u) => net.fetch(u).then((r) => r.text()) : undefined;
 
 // ---------- IPC ----------
 
 function registerIpc() {
   ipcMain.handle('state:load', () => store.state);
   ipcMain.on('state:save', (_e, state) => {
-    store.save(state);
+    // The UI may be a step behind (e.g. sync just brought in new items), so
+    // merge instead of overwriting, and send back anything it was missing.
+    const incoming = normalize(state);
+    const merged = mergeStates(store.state, incoming);
+    const changed = !sameContent(store.state, merged) || JSON.stringify(store.state.settings) !== JSON.stringify(merged.settings);
+    if (changed) store.save(merged);
+    if (!sameContent(incoming, merged)) sendState();
     applySettings(store.state.settings);
+    if (!changed) return;
+    sync?.schedule();
     clearTimeout(reminderTimer);
     reminderTimer = setTimeout(checkReminders, 1500);
+  });
+
+  ipcMain.handle('sync:status', () => sync.status());
+  ipcMain.handle('sync:setClient', (_e, { clientId, clientSecret }) => {
+    if (!/\.apps\.googleusercontent\.com$/.test(String(clientId).trim()) || !String(clientSecret).trim()) {
+      return { ok: false, error: 'That doesn\'t look like a Google OAuth client ID and secret.' };
+    }
+    sync.setClient(clientId, clientSecret);
+    return { ok: true };
+  });
+  ipcMain.handle('sync:signIn', async (_e, kind) => {
+    if (kind !== 'sync' && kind !== 'backup') return { ok: false };
+    try {
+      await sync.signIn(kind, testOpenUrl ? { openUrl: testOpenUrl } : {});
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  });
+  ipcMain.handle('sync:signOut', (_e, kind) => (kind === 'sync' || kind === 'backup') && sync.signOut(kind));
+  ipcMain.handle('sync:now', () => sync.syncNow());
+  ipcMain.handle('backup:now', () => sync.backupNow());
+  ipcMain.handle('backup:openFolder', () => {
+    const id = sync.status().backup.folderId;
+    if (id) shell.openExternal(`https://drive.google.com/drive/folders/${encodeURIComponent(id)}`);
   });
 
   ipcMain.handle('images:saveData', (_e, { bytes, ext, name }) => saveImageBuffer(Buffer.from(bytes), ext, name));
@@ -394,8 +484,13 @@ app.whenReady().then(() => {
   });
 
   Menu.setApplicationMenu(null);
+  createSync();
   registerIpc();
   createWindow();
+  setTimeout(() => sync.syncNow(), 1500);
+  setInterval(() => sync.syncNow(), 3 * 60e3);
+  setTimeout(() => sync.maybeAutoBackup(), 60e3);
+  setInterval(() => sync.maybeAutoBackup(), 60 * 60e3);
   nativeTheme.on('updated', () => {
     if (win && !win.isDestroyed()) win.setBackgroundColor(nativeTheme.shouldUseDarkColors ? '#14161c' : '#f5f6fa');
   });
@@ -408,9 +503,15 @@ app.whenReady().then(() => {
 });
 
 app.on('second-instance', showWindow);
-app.on('before-quit', () => {
+app.on('before-quit', (e) => {
   quitting = true;
   saveWindowState();
   store?.flush();
+  // Push unsynced changes before quitting (gives up after a few seconds).
+  if (sync?.dirty && !quitSyncDone && !SNAPSHOT_STEPS) {
+    e.preventDefault();
+    quitSyncDone = true;
+    Promise.race([sync.syncNow(), new Promise((r) => setTimeout(r, 8000))]).finally(() => app.quit());
+  }
 });
 app.on('window-all-closed', () => app.quit());
